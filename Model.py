@@ -1,4 +1,5 @@
 import lark
+import numpy as np
 import sympy as sp
 import warnings
 
@@ -98,12 +99,13 @@ class SymbolicRegression:
                 return result
                
             #If is a leaf
-            else:
-                return op.Leaf(first_children.value if first_children.type == "NAME" else float(first_children.value))
+            else: return op.Leaf(first_children.value if first_children.type == "NAME" else float(first_children.value))
             
-
+            
         return SymbolicRegression(recursive_construction(parsed_tree))
- 
+
+
+
     def get_leafs(self):
         result = []
         
@@ -116,31 +118,118 @@ class SymbolicRegression:
         recursion(self.__root, result)
                     
         return result
-          
-    #Generate the real forward function (to input, insert a dict, important is every parameter of generated function must be inside the input dict)
-    def get_calculation_function(self):
+    
+    
+    def get_discrete_skeleton(self, TR_inputs_dict):
         
-        f = self.__root.get_string_calculation_function()
+        leafs = self.get_leafs()
+        original_names = [x.get_name() for x in leafs]
         
-        f = eval(f"lambda {', '.join(f['leaf_labels'])}: {f['body']}")
+        labels = set(TR_inputs_dict.keys())
+        name_const = "C"
+        while(name_const in labels): name_const += "_"
         
-        aviable_parameters = set(f.__code__.co_varnames[:f.__code__.co_argcount])
+        i = 0
         
-        def result_function(inputs_dict):
+        for x in leafs:
+            if x.is_constant():
+                x.set_name(f"{name_const}{i}")
+                i += 1
+        
+        result = self.copy()
+        
+        for x, name in zip(leafs, original_names):
+            x.set_name(name)
+        
+        return result
+        
+    
+    def get_gradient_function_on_constants(self, TR_inputs_dict, target_len):
+        
+        skeleton = self.get_discrete_skeleton(TR_inputs_dict)    
+        variables = [x.get_name() for x in self.get_leafs() if not x.is_constant()]
+        constants = [x.get_name() for x in skeleton.get_leafs() if x.get_name() not in variables]
+        
+        gradient = []
+        
+        for c in constants:
             
-            if(not all([type(key) == str for key in inputs_dict.keys()])):
-                raise ValueError(f"All keys must be strings, key getted: {[key for key in inputs_dict.keys()]}")
+            #Derivates
+            derivation = skeleton.derivate(c).simplify_model(TR_inputs_dict, hard = True)
             
-            residual_parameters = aviable_parameters.difference(set(inputs_dict.keys()))
+            #Calculate string of derivation
+            string_calculation_function = derivation.get_root().get_string_calculation_function()
             
-            if(len(residual_parameters) > 0): raise ValueError(f"The parameters {residual_parameters} are not covered, they must be covered")
+            #Prepare string of complete derivate (considering the constants)
+            variables_vector = [f"dict['{x}']" for x in variables]
+            final_str = f"lambda {', '.join(constants)}: (lambda {', '.join(variables)}: {string_calculation_function})({(', ').join(variables_vector)})" 
             
-            return f(**{key: inputs_dict[key] for key in aviable_parameters})
+            #print(f"get_gradient_function_on_constants {c}", final_str)
+            
+            #Ad the function                   
+            gradient.append(eval(final_str, {"dict": TR_inputs_dict, "np": np}))
+
+        #Return the gradient (considering only the constants)
+        return lambda constants: np.array([np.broadcast_to(x(*constants), (target_len,)) for x in gradient])
+    
+    
+    
+    
+    
+    
+    def get_constant_function(self, TR_inputs_dict):
+            
+            skeleton = self.get_discrete_skeleton(TR_inputs_dict)
+            variables = [x.get_name() for x in self.get_leafs() if not x.is_constant()]
+            constants = [x.get_name() for x in skeleton.get_leafs() if x.get_name() not in variables]
+            
+            string_calculation_function = skeleton.get_root().get_string_calculation_function()
+    
+            variables_vector = [f"dict['{x}']" for x in variables]
+            
+            final_str = f"lambda {', '.join(constants)}: (lambda {', '.join(variables)}: {string_calculation_function})({(', ').join(variables_vector)})"
+            
+            #print("get_constant_function", final_str)
+            
+            return eval(final_str, {"dict": TR_inputs_dict, "np": np})
+    
+    
+    def derivate(self, symbol):
         
-        return result_function
+        root = self.get_root()
+        
+        def recursion(node):
+            
+            if(isinstance(node, op.Leaf)):
+                name = node.get_name()
+                return (name, "1", True) if name == symbol else (name, "0", False)
+            
+            visit_results = [recursion(c) for c in node.get_childrens()]
+            
+            bases =     [x[0] for x in visit_results]
+            derivates = [x[1] for x in visit_results]
+            presences = [x[2] for x in visit_results]
+            
+            base = str(node)
+            presence = any(presences)
+            derivate = node.get_string_derivation_function(bases, derivates, presences) if presence else "0"
+            
+            return (base, derivate, presence)
+        
+        return SymbolicRegression.string_to_tree(recursion(root)[1])
+    
+
+    def extract_constant_solution(self):
+        return [x.get_name() if x.is_constant() else None for x in self.get_leafs()]
+    
+    def load_constant_solution(self, solution):
+        for l, s in zip(self.get_leafs(), solution):
+            if(s != None): l.set_name(s)
+
+
     
     #Apply syntax simplification con Sympy
-    def simplify_model(self):
+    def simplify_model(self, TR_inputs_dict, hard):
         
         def clean(tree):
             
@@ -152,7 +241,7 @@ class SymbolicRegression:
                 try:
                     
                     #Try to apply a direct calculation
-                    new_node = op.Leaf(eval(f"lambda: {tree.get_string_calculation_function()['body']}")())
+                    new_node = op.Leaf(tree.forward_calculation_memory_sub_tree({}, 1).get_memory('forward'))
                     self.replace_subtree(tree, new_node) 
                     
                 except: pass
@@ -178,65 +267,42 @@ class SymbolicRegression:
                 self.replace_subtree(tree, new_node)
                 return self
             
+        
+        if(hard):
+                
+            f = si.to_sympy(self.get_root().copy_sub_tree())
+            f = sp.expand(f)
+            f = sp.factor(f)
+            f = sp.powsimp(f)
+            f = sp.nsimplify(f)
+            f.doit()
             
+            try:
+                f = si.from_sympy(f, TR_inputs_dict)
+                if(len(f.get_all_subtree_nodes()) <= len(self.get_root().get_all_subtree_nodes())): self.replace_subtree(self.get_root(), f)
+            
+            except: pass
+            
+        
         clean(self.get_root())
+        
+        self.get_root().sort_internal_nodes()
                 
         return self  
         
-          
-        
-        #Clean tree from chain node with one node
-        #def clean_chain_node_one_child(tree, node):
-        #    
-        #    #for c in node.get_childrens(): clean_chain_node_one_child(tree, c)
-        #    
-        #    if(isinstance(node, op.ChainOperationNode)):
-        #                        
-        #        flat_childrens = []
-        #        for c in node.get_childrens():
-        #            if(type(c) == type(node)):
-        #                flat_childrens += c.get_childrens()
-        #                node.free_connection(c)
-        #            
-        #        for fc in flat_childrens:
-        #            fc.get_father().free_connection(fc)
-        #            node.new_connection(fc)
-        #    
-        #    if(isinstance(node, op.ChainOperationNode) and len(node.get_childrens()) == 1):
-        #        
-        #        child = node.get_childrens()[0]
-        #        node.free_connection(child)
-        #        tree.replace_subtree(node, child)
-        #       
-        #f = si.to_sympy(self.get_root().copy_sub_tree())
-        #f = sp.expand(f)
-        #f = sp.factor(f)
-        #f = sp.powsimp(f)
-        #f = sp.nsimplify(f)
-        #f.doit()
-        #
-        #try:
-        #
-        #    f = si.from_sympy(f, TR_inputs_dict)
-        #
-        #if(len(f.get_all_subtree_nodes()) <= len(self.get_root().get_all_subtree_nodes())): self.replace_subtree(self.get_root(), f)
-        #
-        #except: return self
-        #
-        #clean_chain_node_one_child(self, self.get_root())
-        
-        
-    
 
 
     #Learn phase   
-    def learn(self, TR_inputs_dict, TR_output, learning_algorithm, stop_criteria = lambda x: False, metric_functions = {}):
+    def learn(self, TR_inputs_dict, TR_output, learning_algorithm, alpha, stop_criteria = lambda x: False, metric_functions = {}):
         
         warnings.filterwarnings('ignore', category=RuntimeWarning)
+        
+        self.set_root(op.Leaf(np.mean(TR_output)))
                 
         result = learning_algorithm(self,
                                     TR_inputs_dict,
                                     TR_output,
+                                    alpha,
                                     stop_criteria,
                                     metric_functions)
                             

@@ -1,4 +1,5 @@
 import numpy as np
+from scipy.optimize import minimize
 
 import Operations as op
 import Errors as er
@@ -15,15 +16,17 @@ class GreedyStatisticalMapping:
         self._metric_results = {}
         self._metric_functions = []
 
-        #Every values of dict = (index of package, index of extension to start inside the package)
-        self._dict_extension_history = dict()
+        #In both dicts = skeleton: constants
+        #Suspended paths: All suspended paths not already tried
+        #Tried trees: All paths tried
+        self._dict_extension_history = {"suspended paths": dict(), "tried trees": dict()}
 
     #Action where save every metrics
     def checkpoint_metrics(self):
         for key in self._metric_results:
             result = self._metric_functions[key](self._model)
             self._metric_results[key].append(result)
-            #print(key, result)
+            print(key, result)
         
     #Operation before training phase
     def _pre_learning(self, model, metrics):
@@ -32,7 +35,9 @@ class GreedyStatisticalMapping:
         self._metric_results = {key: [] for key in metrics.keys()}
     
     
-    def __call__(self, model, TR_inputs_dict, TR_output, stop_criteria, metric_functions = {}):
+    def __call__(self, model, TR_inputs_dict, TR_output, alpha, stop_criteria, metric_functions = {}):
+        
+        self._alpha = alpha
         
         self._pre_learning(model, metric_functions)
         self._body_learning(TR_inputs_dict, TR_output, stop_criteria)
@@ -40,7 +45,7 @@ class GreedyStatisticalMapping:
         result = self._metric_results.copy()
         self._metric_results = {}
         
-        result = {"results": result, "history": self._dict_extension_history}
+        result = {"results": result} | self._dict_extension_history
         
         return result
     
@@ -75,29 +80,24 @@ class GreedyStatisticalMapping:
         return valid
 
     #rollback to a previous tree
-    def rollback(self, model_firm, TR_inputs_dict, TR_output): 
-      
-        #Every time you do the rollbackaion, the model_firm is a trap where you cannot go further
-        self._dict_extension_history[model_firm] = None
+    def rollback(self):
         
-        #Calculate all possible transition valid transition, and sorted by value
-        possible_transportations = sorted([{"model": x, "score": self._dict_extension_history[x][1]} for x in self._dict_extension_history.keys() if self._dict_extension_history[x] != None], key = lambda x: -x["score"])
+        dictionary = self._dict_extension_history["suspended paths"]
         
-        #If no transport is possible, the algorithm finish
-        if(len(possible_transportations) == 0): return False
-
-        #Go to the most promising state. The risk is to fall to a next state that is not the best considering the all next state from memory,
-        #but we cannot know (otherwise the computational cost will be more heavy)
-        self._model.set_root(SymbolicRegression.string_to_tree(possible_transportations[0]["model"]).get_root())
+        choices = sorted(list(dictionary.keys()), key = lambda x: -x["score"])
         
-        self._model.get_root().forward_calculation_memory_sub_tree(TR_inputs_dict, len(TR_output))
-
-        self._previous_MDL = None
-        self._actual_MDL = None
-
-        self.__calculate_MDL(TR_output)
+        if(len(choices) == 0): return False
         
-        #Return the signal that algorithm must repeat the iteration
+        choice = choices[0]
+        self._model = SymbolicRegression.string_to_tree(choice)
+        self._model.load_constant_solution(dictionary[choice]["constants"])
+        self._actual_MDL = dictionary[choice]["MDL"]
+        
+        self._dict_extension_history["tried trees"][choice] = {"constants": dictionary[choice]["constants"]}
+        del self._dict_extension_history["suspended paths"][choice]
+        
+        print(f"Rollback to: {self._model}")
+        
         return None
 
 
@@ -229,6 +229,9 @@ class GreedyStatisticalMapping:
         
         return results
 
+
+
+
     #Heuristic analysis step, where from each node, extract every candidates extensions
     def heuristics_analysis(self, TR_inputs_dict, TR_output):
         
@@ -244,13 +247,7 @@ class GreedyStatisticalMapping:
             coefficients += self.__base_analysis(node, TR_inputs_dict, target_len)
             
             #For unary and chain operations  (cost: oper)
-            if(not isinstance(node, op.Leaf)):
-                
-                coefficients += self.__node_non_linear_analysis(node, node.get_memory("forward"), target_len, None)
-                
-                X = node.get_memory("forward")
-                Y = node.get_memory("backward")
-                mask = np.isfinite(Y)
+            if(not isinstance(node, op.Leaf)): coefficients += self.__node_non_linear_analysis(node, node.get_memory("forward"), target_len, None)
 
             #For leaf node (variable and constant)  (cost: oper)     
             else: coefficients += self.__leaf_non_linear_analysis(node, TR_inputs_dict, target_len)
@@ -321,50 +318,9 @@ class GreedyStatisticalMapping:
         for x in self._model.get_root().get_all_subtree_nodes(): choices += all_analysis(x)
 
         return sorted(choices, key = lambda x: -x["score"])
-       
-
-    #Extension phase (tree already wet with TR set)
-    def __extension_step(self, TR_inputs_dict, TR_output):
+  
+    def __translate_subtree(self, choice):
         
-        target_len = len(TR_output)
-        
-        #Calculate the firm
-        model_firm = str(self._model)
-        
-        #If this tree is blocked, apply rollback
-        if(model_firm in self._dict_extension_history.keys() and 
-           self._dict_extension_history[model_firm] == None): return self.rollback(model_firm, TR_inputs_dict, TR_output)
-        
-        #Take next index aviable modification from this tree (considering the idnex of choice)
-        i = self._dict_extension_history[model_firm][0] if model_firm in self._dict_extension_history.keys() else 0
-        
-        #If this new state is worse of previous state, apply rollback
-        if(not (self._previous_MDL is None) and not (self._actual_MDL is None) and (self._previous_MDL < self._actual_MDL)):
-        
-            result = self.rollback(model_firm, TR_inputs_dict, TR_output)
-            del self._dict_extension_history[model_firm]
-            return result
-
-        #FORWARD - BACKWARD STEPS
-        self._model.get_root().forward_calculation_memory_sub_tree(TR_inputs_dict, target_len).backward_calculation_memory_sub_tree(TR_output, target_len)
-        
-        #CONTROL TO rollback
-        if(np.any(~np.isfinite(self._model.get_root().get_memory("forward")))): return self.rollback(model_firm, TR_inputs_dict, TR_output)
-
-        #STATISTICAL SCORES STEP
-        choices = self.heuristics_analysis(TR_inputs_dict, TR_output)      
-        
-        #MODIFICATION STEP
-        
-        #CONTROL TO ROLLBACK
-        if(choices == []): return self.rollback(model_firm, TR_inputs_dict, TR_output)
-
-        #EXTENSION STEP
-        if(i >= len(choices)): return self.rollback(model_firm, TR_inputs_dict, TR_output)
-
-        #Choose te next extension
-        choice = choices[i]
-
         modification = choice["modification"]
         node = choice["node"]
         
@@ -408,72 +364,222 @@ class GreedyStatisticalMapping:
             chain_sub_set_child = choice["node"].__class__()
             
             sub_set_child.new_connection(chain_sub_set_child)
-            for x in sub_set: chain_sub_set_child.new_connection(x)
+            for x in sub_set: chain_sub_set_child.new_connection(x.copy_sub_tree())
             
             new_node.new_connection(sub_set_child)
-            for x in others: new_node.new_connection(x)
+            for x in others: new_node.new_connection(x.copy_sub_tree())
         
         else: raise TypeError(f"Modification type {modification} is not allowed")
+        
+        return new_node
+        
 
-        #Update the history dict
-        self._dict_extension_history[model_firm] = (i+1, choice["score"])
-            
-        #Apply the substitution
-        self._model.replace_subtree(choice["node"], new_node)        
-                    
-        #SYNTAX REDUCTION STEP
-        self._model.simplify_model()
-            
-        return True
+    #CAPIRE SE L' ESTENSIONE VA FATTA SEMPRE (SCARTANDO I PUNTI IN CUI LA BACKWARD NON C'è), O FARLA SOLO QUANDO CI SONO TUTTI I PUNTI (QUINDI LASCIARE TUTTO COSì)
+    def __linear_extension(self, node, TR_inputs_dict, output, target_len):
+        
+        #return node
+        
+        node.forward_calculation_memory_sub_tree(TR_inputs_dict, target_len)
+        
+        real = node.get_memory("forward")
 
-    #Structure cost for MDL score
-    #def __information_cost_structure(self, k):
-    #    
-    #    def recursion(node):
-    #        
-    #        subtree_cost = np.sum([recursion(c) for c in node.get_childrens()])
-    #        
-    #        # Unary operation: sin, cos, arcsin, arccos, exp, ln, sqrt, div
-    #        if isinstance(node, op.UnaryOperationNode): node_cost = np.log2(8)
-    #            
-    #        # Chain operation: add, mul
-    #        elif isinstance(node, op.ChainOperationNode): node_cost = np.log2(2) + np.log2(len(node.get_childrens()))
-    #            
-    #        # Constant
-    #        elif node.is_constant(): node_cost = 1.0
-    #        
-    #        # Variable
-    #        else: node_cost = 1.0 + np.log2(k)
-    #            
-    #        return subtree_cost + node_cost
-    #    
-    #    return recursion(self._model.get_root())
+        mean_fx = np.mean(real)
+        mean_y = np.mean(output)
+
+        diff_fx = real - mean_fx
+        diff_y = output - mean_y
+
+        a = np.sum(diff_fx * diff_y) / np.sum(diff_fx**2)
+        b = mean_y - a * mean_fx
+        
+        if(not np.isfinite(a)): a = 1
+        if(not np.isfinite(b)): b = 0
+        
+        return op.add(op.mul(op.Leaf(a), node), op.Leaf(b))
     
-    
-    #Calculate MDL score, and update the MDL history values
-    def __calculate_MDL(self, TR_output):
-        
-        alpha = 0
-        
-        MDL_score = er.MSE(self._model.get_root().get_memory("forward"), TR_output) #+ (alpha * self._model.get_root().get_all_subtree_nodes())
-        
-        self._previous_MDL = self._actual_MDL
-        self._actual_MDL = MDL_score
 
 
-    #Apply a set of refreshing actions
-    def __refresh(self, TR_inputs_dict, TR_output):
+
+    #Extension phase (tree already wet with TR set)
+    def __extension_step(self, TR_inputs_dict, TR_output):
+        
         target_len = len(TR_output)
-        self._model.get_root().forward_calculation_memory_sub_tree(TR_inputs_dict, target_len).backward_calculation_memory_sub_tree(TR_output, target_len)
-        self.checkpoint_metrics()
         
-        self.__calculate_MDL(TR_output)
+        generator_starting_points = np.random.default_rng(seed = 42)
+        
+        #FORWARD - BACKWARD STEPS
+        self._model.get_root().forward_calculation_memory_sub_tree(TR_inputs_dict, target_len).backward_calculation_memory_sub_tree(TR_output, target_len)
+        
+        #STATISTICAL SCORES STEP
+        choices = self.heuristics_analysis(TR_inputs_dict, TR_output)
+        
+        final_choices = []
+        
+        forbidden_skeletons = set(self._dict_extension_history["suspended paths"].keys()).union(set(self._dict_extension_history["tried trees"].keys()))
+        clusters = dict()
+        
+        for choice in choices:
+            
+            #Apply the modification with linear extension
+            old_node = choice["node"]    
+            new_node = self.__linear_extension(self.__translate_subtree(choice), TR_inputs_dict, old_node.get_memory("backward"), target_len)
+            
+            #Calculate the puppet
+            self._model.replace_subtree(old_node, new_node)
+            puppet = self._model.copy()
+            self._model.replace_subtree(new_node, old_node)
+
+            #Simplification -> sort the tree
+            puppet.simplify_model(TR_inputs_dict, hard = True).get_root().sort_internal_nodes()
+            
+            #Extract the continuous solution and discrete skeleton
+            continuous_solution = tuple([x.get_name() if x.is_constant() else None for x in puppet.get_leafs()])
+            skeleton = puppet.get_discrete_skeleton(TR_inputs_dict)
+            
+            #Cluster the skeleton and continuous solution
+            str_skeleton = str(skeleton)
+            
+            valid_indices = [i for i, x in enumerate(continuous_solution) if x is not None]
+            total_consts = len(valid_indices)
+            
+            #Do not insert the skeleton if it is forbidden or there is no any constant to optimize
+            if(str_skeleton in forbidden_skeletons): continue
+            
+            if(str_skeleton not in clusters.keys()):
+                
+                clusters[str_skeleton] = []
+                
+                if(total_consts == 0):
+                   
+                    # Genera tutti e 3 i campioni in una sola chiamata a NumPy (molto più veloce!)
+                    samples = generator_starting_points.normal(loc=0.0, scale=10.0, size=(3, total_consts))
+
+                    base_list = [None] * len(continuous_solution)
+                    
+                    for point in samples:
+                        
+                        base = base_list.copy()
+                        
+                        #print(puppet)
+                        
+                        #Optimize
+                        fun = puppet.get_constant_function(TR_inputs_dict)
+                        gradient = puppet.get_gradient_function_on_constants(TR_inputs_dict, target_len)
+                        
+                        def loss_and_grad_function(constants):
+                            with np.errstate(all="ignore"):
+                                y_model = fun(*constants)
+                                loss = float(er.MSE(y_model, TR_output))
+                                
+                                if not np.isfinite(loss): return 1e15, np.zeros_like(constants, dtype=np.float64)
+                                    
+                                grad = -(2.0 / target_len) * (gradient(constants) @ (TR_output - y_model))
+                                
+                                if not np.all(np.isfinite(grad)): grad = np.nan_to_num(grad, nan=0.0, posinf=0.0, neginf=0.0)
+                                    
+                            return loss, grad
+                            
+                        #print(point)
+                        
+                        #point = minimize(fun = loss_and_grad_function, x0 = point, method = "BFGS", jac = True, options = {"maxiter": 10, "gtol": 1e-5}).x
+
+                        #Make a final ridefinition of values constants / result
+                        for idx, val in zip(valid_indices, point):
+                            base[idx] = val
+
+                        #Apply the new solution (considering the statistical score like most low possible, because we don't have the statistical score)
+                        clusters[str_skeleton].append((base, -float("inf")))
+                    
+                    
+            
+            clusters[str_skeleton].append((continuous_solution, choice["score"]))
+        
+            
+        #Calculate and choose the best continuous solution for each cluster
+        for cluster in clusters.keys():
+            
+            #print("CLUSTER:", cluster)
+            #for i in clusters[cluster]: print(i)
+            
+            score = -float("inf")
+            
+            puppet = SymbolicRegression.string_to_tree(cluster)
+            
+            candidates = []
+            
+            for constants, s in clusters[cluster]:
+                
+                score = max([score, s])
+                
+                puppet.load_constant_solution(constants)
+                
+                puppet.get_root().forward_calculation_memory_sub_tree(TR_inputs_dict, target_len)
+                
+                candidates.append((puppet.copy(), er.MSE(puppet.get_root().get_memory("forward"), TR_output)))
+                
+            #Prepare the final result from this cluster
+            winner = sorted(candidates, key = lambda x: x[1])[0][0]
+            winner.get_root().forward_calculation_memory_sub_tree(TR_inputs_dict, target_len)
+            
+            constants = winner.extract_constant_solution()
+            
+            skeleton = winner.get_discrete_skeleton(TR_inputs_dict)
+            
+            final_choices.append({"structure": str(skeleton), "constants": constants, "score": score, "MDL": self.__calculate_MDL(puppet, TR_output)})
+            
+        
+        #for i in final_choices: print(i)
+        
+        
+        #Filter choices where: actual MDL >= MDL
+        final_choices = [x for x in final_choices if np.isfinite(x["MDL"]) and x["MDL"] <= self._actual_MDL]
+        
+        #CONTROL TO ROLLBACK
+        if(final_choices == []): return self.rollback()
+        
+        final_choices = sorted(final_choices, key = lambda x: -x["score"])
+
+        #Choose the next model
+        choice = final_choices[0]
+        self._model = SymbolicRegression.string_to_tree(choice["structure"])
+        
+        self._model.load_constant_solution(choice["constants"])
+            
+        self._actual_MDL = choice["MDL"]
+        
+        #SYNTAX REDUCTION STEP
+        self._model.simplify_model(TR_inputs_dict, hard = True)
+        
+        for i in final_choices[1:]:
+
+            try: actual_score =    self._dict_extension_history["suspended paths"][i["structure"]]["score"]
+            except: actual_score = -float("inf")
+
+            #Save the model, saving the max score between actual and new score
+            self._dict_extension_history["suspended paths"][i["structure"]] = {"constants": i["constants"], "score": max([i["score"], actual_score]), "MDL": i["MDL"]}
+            
+        structure_choice = choice["structure"]
+        del choice["structure"]
+            
+        self._dict_extension_history["tried trees"][structure_choice] = {"constants": choice["constants"]}
+        
+        try: del self._dict_extension_history["suspended paths"][choice["structure"]]
+        except: pass
+
+        return True
+    
+    
+
+    #Calculate MDL score, and update the MDL history values
+    def __calculate_MDL(self, model, TR_output):
+        error = er.MSE(model.get_root().get_memory("forward"), TR_output)
+        complexity = len(model.get_root().get_all_subtree_nodes())
+        
+        return error + (self._alpha * complexity)
+
 
     #Start body iterations training
     def _body_learning(self, TR_inputs_dict, TR_output, stop_criteria):
-        
-        self._previuous_MDL = None
-        self._actual_MDL   = None
         
         len_inputs = [len(TR_inputs_dict[x]) for x in TR_inputs_dict.keys()]
         
@@ -483,9 +589,15 @@ class GreedyStatisticalMapping:
         elif(type(TR_output) not in [int, float] and len(TR_output) != np.mean(len_inputs)): raise ValueError("TR output has no the same points of TR input")
 
         #Set the constant in numpy array (so everything is in array)
-        if(type(TR_output) in [int, float]): TR_output = np.array([TR_output for _ in range(np.var(len_inputs))])
-
-        self.__refresh(TR_inputs_dict, TR_output)
+        if(type(TR_output) in [int, float]): TR_output = np.array([TR_output for _ in range(np.mean(len_inputs))])
+        
+        self._dict_extension_history["tried trees"][str(self._model.get_discrete_skeleton(TR_inputs_dict))] = {"constants": self._model.extract_constant_solution()}
+        
+        target_len = len(TR_output)
+        self._model.get_root().forward_calculation_memory_sub_tree(TR_inputs_dict, target_len).backward_calculation_memory_sub_tree(TR_output, target_len)
+        self._actual_MDL = self.__calculate_MDL(self._model, TR_output)
+        
+        self.checkpoint_metrics()
         
         i = 0
         
@@ -500,13 +612,13 @@ class GreedyStatisticalMapping:
             #False = Stop the learning
  
             #While algorithm reach a valid tree
-            Go = None
-            while(Go is None): Go = self.__extension_step(TR_inputs_dict, TR_output)
-                
-            self.__refresh(TR_inputs_dict, TR_output)
+            #Go = None
+            Go = self.__extension_step(TR_inputs_dict, TR_output)
+            
+            self.checkpoint_metrics()
 
             i += 1
             
             print(f"Iteration done {i} {'-'*100}")
 
-            if(not Go): break
+            if(Go == False): break

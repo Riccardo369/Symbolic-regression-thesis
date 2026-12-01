@@ -43,6 +43,6 @@ X_dict = {"X": np.linspace(0, 10, 1000) + 0.01}
 for t in tests:
     
     print("BEFORE:", t)
-    print("AFTER: ", SymbolicRegression.string_to_tree(t).simplify_model())
+    print("AFTER: ", SymbolicRegression.string_to_tree(t).simplify_model(X_dict, hard = True))
     print("")
     

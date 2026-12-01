@@ -38,13 +38,15 @@ class OperationNode:
         
         def recursion(node):
             
-            for i in node.__childrens: recursion(i)
+            for i in node._childrens: recursion(i)
             
             if(isinstance(node, Leaf)): return
             
-            else: node.__childrens = sorted(node.__childrens, key = lambda x: str(x))
+            else: node._childrens = sorted(node._childrens, key = lambda x: str(x))
         
         recursion(self)
+        
+        return self
 
     def __eq__(self, x):
         
@@ -200,7 +202,7 @@ class OperationNode:
     def _check_type_name(self, name):
         return True
 
-    def check_input_domain(i, output):
+    def check_input_domain(i, input):
         return True
     
     def check_output_domain(output):
@@ -208,28 +210,25 @@ class OperationNode:
     
     #NODE METHODS (valid only for the node, not for the all sub tree). For correct functions, the require memory must be calculated already
 
+    def get_string_derivation_function(self, bases, derivates, presences):
+        return NotImplemented
+
     #Get the string function of all subtree
     def get_string_calculation_function(self):
-        
+
         leaf_labels = []
-        
+
         def recursion(node, leaf_labels):
-            if(issubclass(type(node), Leaf)):
-                leaf_label = node.get_name()
-                if(leaf_label not in leaf_labels):
-                    try: float(leaf_label)
-                    except: leaf_labels.append(leaf_label)
-                return leaf_label
-            
+            if(issubclass(type(node), Leaf)): return str(node.get_name())
             result = f"({node.get_string_calculation_structure([recursion(child, leaf_labels) for child in node.get_childrens()])})"
-            
+
             return result
-        
+
         body = recursion(self, leaf_labels)
-    
-        return {"leaf_labels": leaf_labels, "body": body}
- 
-    #Get the operation in string form 
+
+        return body
+
+    #Get the operation in string form
     def get_string_calculation_structure(self, x):
         return NotImplemented
 
@@ -240,6 +239,10 @@ class OperationNode:
     #Calculate backward value. REQUIRE backward from father and forward from childrens
     def backward_calculation(real_inputs, expected_output):
         return NotImplemented
+    
+    def connect_childrens(self, childrens):
+        for c in childrens: self.new_connection(c.copy_sub_tree())
+        return self
 
     #Copy all sub tree
     def copy_sub_tree(self):
@@ -338,8 +341,9 @@ class Leaf(OperationNode):
 
 class add(ChainOperationNode):
     
-    def __init__(self):
+    def __init__(self, *childrens):
         super().__init__()
+        self.connect_childrens(childrens)
         
     def __str__(self):
         return f"{self.__class__.__name__}({', '.join(sorted([str(x) for x in self.get_childrens()]))})"
@@ -355,12 +359,18 @@ class add(ChainOperationNode):
         return [expected_output - (forward_sum - i) for i in forward_inputs]
 
     def get_string_calculation_structure(self, x):
-        return f"{' + '.join(sorted([str(r.get_string_calculation_function()['body']) for r in self.get_childrens()]))}"
+        return ' + '.join(x)
+    
+    def get_string_derivation_function(self, bases, derivates, presences):
+        sub_terms = [derivate for derivate, presence in zip(derivates, presences) if presence]
+        return add(*sub_terms) if len(sub_terms) > 1 else sub_terms[0]
+
 
 class mul(ChainOperationNode):
     
-    def __init__(self):
+    def __init__(self, *childrens):
         super().__init__()
+        self.connect_childrens(childrens)
         
     def __str__(self):
         return f"{self.__class__.__name__}({', '.join(sorted([str(x) for x in self.get_childrens()]))})"
@@ -392,12 +402,29 @@ class mul(ChainOperationNode):
         return result
 
     def get_string_calculation_structure(self, x): 
-        return f"{' * '.join(sorted([str(r.get_string_calculation_function()['body']) for r in self.get_childrens()]))}"
+        return ' * '.join(x)
+    
+    def get_string_derivation_function(self, bases, derivates, presences):
+        
+        sub_terms = []
+        
+        for i, derivate, presence in zip(list(range(len(bases))), derivates, presences):
+            
+            if(not presence): continue
+            
+            bases_copy = list(bases)
+            del bases_copy[i]
+            
+            sub_terms.append(mul(*([derivate] + bases_copy)))
+        
+        return add(*sub_terms) if len(sub_terms) > 1 else sub_terms[0]
+    
 
 class div(UnaryOperationNode):
     
-    def __init__(self):
+    def __init__(self, *childrens):
         super().__init__(True)
+        self.connect_childrens(childrens)
         
     def check_input_domain(i, input):
         if(i == 0 and type(input) in [float, int]): return np.abs(input) >= OperationNode._tol
@@ -424,8 +451,16 @@ class div(UnaryOperationNode):
 
     def get_string_calculation_structure(self, x):
         return f"1 / {x[0]}"
+    
+    def get_string_derivation_function(self, bases, derivates, presences):
+        return mul(Leaf(-1), div(mul(bases[0],   bases[0])),   derivates[0])
+
 
 class sin(UnaryOperationNode):
+    
+    def __init__(self, *childrens):
+        super().__init__(False)
+        self.connect_childrens(childrens)
     
     def __init__(self):
         super().__init__(False)
@@ -442,11 +477,15 @@ class sin(UnaryOperationNode):
 
     def get_string_calculation_structure(self, x):
         return f"np.sin({x[0]})"
+    
+    def get_string_derivation_function(self, bases, derivates, presences):
+        return mul(cos(bases[0]), derivates[0])
       
 class cos(UnaryOperationNode):
-    
-    def __init__(self):
+        
+    def __init__(self, *childrens):
         super().__init__(False)
+        self.connect_childrens(childrens)
         
     def check_output_domain(output):
         if(type(output) in [float, int]): return np.abs(output) <= 1 + OperationNode._tol
@@ -460,11 +499,15 @@ class cos(UnaryOperationNode):
 
     def get_string_calculation_structure(self, x):
         return f"np.cos({x[0]})"
+    
+    def get_string_derivation_function(self, bases, derivates, presences):
+        return mul(Leaf(-1), sin(bases[0]), derivates[0])
 
 class arcsin(UnaryOperationNode):
     
-    def __init__(self):
+    def __init__(self, *childrens):
         super().__init__(True)
+        self.connect_childrens(childrens)
 
     def check_input_domain(i, input):
 
@@ -486,11 +529,16 @@ class arcsin(UnaryOperationNode):
 
     def get_string_calculation_structure(self, x):
         return f"np.arcsin({x[0]})"
+    
+    def get_string_derivation_function(self, bases, derivates, presences):
+        return mul(div(sqrt(add(Leaf(1), mul(Leaf(-1), bases[0], bases[0])))), derivates[0])
+    
 
 class arccos(UnaryOperationNode):
     
-    def __init__(self):
+    def __init__(self, *childrens):
         super().__init__(True)
+        self.connect_childrens(childrens)
 
     def check_input_domain(i, input):
         
@@ -511,11 +559,15 @@ class arccos(UnaryOperationNode):
    
     def get_string_calculation_structure(self, x):
         return f"np.arccos({x[0]})"
+    
+    def get_string_derivation_function(self, bases, derivates, presences):
+        return mul(Leaf(-1), div(sqrt(add(Leaf(1), mul(Leaf(-1), bases[0], bases[0])))), derivates[0])
 
 class exp(UnaryOperationNode):
     
-    def __init__(self):
+    def __init__(self, *childrens):
         super().__init__(True)
+        self.connect_childrens(childrens)
         
     def check_output_domain(output):
         if(type(output) in [float, int]): return output > 0
@@ -531,11 +583,15 @@ class exp(UnaryOperationNode):
         
     def get_string_calculation_structure(self, x):
         return f"np.exp({x[0]})"
+    
+    def get_string_derivation_function(self, bases, derivates, presences):
+        return mul(exp(bases[0]), derivates[0])
    
 class ln(UnaryOperationNode):
     
-    def __init__(self):
+    def __init__(self, *childrens):
         super().__init__(True)
+        self.connect_childrens(childrens)
 
     def check_input_domain(i, input):
 
@@ -553,11 +609,15 @@ class ln(UnaryOperationNode):
 
     def get_string_calculation_structure(self, x):
         return f"np.log({x[0]})"
+    
+    def get_string_derivation_function(self, bases, derivates, presences):
+        return mul(div(bases[0]), derivates[0])
 
 class sqrt(UnaryOperationNode):
     
-    def __init__(self):
+    def __init__(self, *childrens):
         super().__init__(True)
+        self.connect_childrens(childrens)
 
     def check_input_domain(i, input):
         
@@ -579,4 +639,6 @@ class sqrt(UnaryOperationNode):
     def get_string_calculation_structure(self, x):
         return f"np.sqrt({x[0]})"
 
+    def get_string_derivation_function(self, bases, derivates, presences):
+        return mul(div(mul(Leaf(2), sqrt(bases[0]))), derivates[0])
 
